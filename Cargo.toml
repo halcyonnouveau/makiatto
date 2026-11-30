@@ -48,7 +48,7 @@ sqlx = { version = "0.9", features = [
 ] }
 
 # WASM Runtime
-wasmtime = "50"
+wasmtime = "51"
 wasmtime-wasi = "50"
 
 # DNS
