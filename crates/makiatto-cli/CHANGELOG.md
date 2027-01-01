@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.2](https://github.com/halcyonnouveau/makiatto/compare/v0.6.1...v0.6.2) - 2027-01-01
+
+### Fixed
+
+- *(web)* time out silent connections and back off after failed accepts ([#244](https://github.com/halcyonnouveau/makiatto/pull/244))
+
+### Other
+
+- update all dependencies ([#245](https://github.com/halcyonnouveau/makiatto/pull/245))
+
 ## [0.6.1](https://github.com/halcyonnouveau/makiatto/compare/v0.6.0...v0.6.1) - 2026-06-12
 
 ### Added
