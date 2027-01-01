@@ -71,5 +71,10 @@ uuid = { workspace = true }
 wasmtime = { workspace = true }
 wasmtime-wasi = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+netlink-packet-core = { workspace = true }
+netlink-packet-route = { workspace = true }
+netlink-sys = { workspace = true }
+
 [lints]
 workspace = true
