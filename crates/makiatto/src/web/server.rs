@@ -23,7 +23,6 @@ use hyper_util::{
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
-    sync::mpsc,
     time::{Instant, sleep, timeout},
 };
 use tokio_rustls::TlsAcceptor;
@@ -61,26 +60,21 @@ impl ConnectionTimeouts {
     }
 }
 
-/// Accept connections until told to shut down, serving TLS if given an acceptor.
+/// Accept connections until dropped, serving TLS if given an acceptor.
 ///
-/// Open connections are asked to finish their current request and close once this
-/// returns.
+/// Open connections are asked to finish their current request and close when this
+/// future is dropped.
 pub(crate) async fn serve(
     listener: TcpListener,
     app: Router,
     tls_acceptor: Option<TlsAcceptor>,
     timeouts: ConnectionTimeouts,
-    mut shutdown_rx: mpsc::Receiver<()>,
 ) {
     let shutdown = CancellationToken::new();
     let _shutdown_guard = shutdown.clone().drop_guard();
 
     loop {
-        let (stream, addr) = tokio::select! {
-            connection = accept(&listener) => connection,
-            _ = shutdown_rx.recv() => break,
-        };
-
+        let (stream, addr) = accept(&listener).await;
         let app = app.clone();
         let tls_acceptor = tls_acceptor.clone();
         let shutdown = shutdown.clone();
@@ -91,7 +85,11 @@ pub(crate) async fn serve(
                 return;
             };
 
-            match timeout(timeouts.handshake, tls_acceptor.accept(stream)).await {
+            let handshake = tokio::select! {
+                () = shutdown.cancelled() => return,
+                result = timeout(timeouts.handshake, tls_acceptor.accept(stream)) => result,
+            };
+            match handshake {
                 Ok(Ok(stream)) => serve_connection(stream, addr, app, timeouts, shutdown).await,
                 Ok(Err(e)) => debug!("TLS handshake with {addr} failed: {e}"),
                 Err(_) => debug!("TLS handshake with {addr} timed out"),
@@ -267,7 +265,10 @@ mod tests {
         server::{ClientHello, ResolvesServerCert},
         sign::CertifiedKey,
     };
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        sync::mpsc,
+    };
 
     use super::*;
 
@@ -280,6 +281,23 @@ mod tests {
     const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
     const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
     const SETTINGS: &[u8] = &[0, 0, 0, 4, 0, 0, 0, 0, 0];
+    #[tokio::test]
+    async fn shutdown_cancels_pending_handshakes() {
+        let acceptor = tls_acceptor();
+        let config = acceptor.config().clone();
+        let (mut client, shutdown) =
+            start(hello(), Some(acceptor), ConnectionTimeouts::new(LONG)).await;
+        // Wait for the connection to acquire its own reference to the TLS configuration.
+        timeout(SOON, async {
+            while Arc::strong_count(&config) <= 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        shutdown.send(()).await.unwrap();
+        assert_closed(&mut client).await;
+    }
 
     #[tokio::test]
     async fn bounds_protocol_detection() {
@@ -392,8 +410,13 @@ mod tests {
     ) -> (TcpStream, mpsc::Sender<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
-        tokio::spawn(serve(listener, app, tls_acceptor, timeouts, shutdown_rx));
+        let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
+        tokio::spawn(async move {
+            tokio::select! {
+                () = serve(listener, app, tls_acceptor, timeouts) => {},
+                _ = shutdown_rx.recv() => {},
+            }
+        });
         (TcpStream::connect(addr).await.unwrap(), shutdown_tx)
     }
 
@@ -522,9 +545,12 @@ mod tests {
 
     #[tokio::test]
     async fn finishes_request_before_shutting_down() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let handler_started = started.clone();
         let app = Router::new().route(
             "/",
-            get(|| async {
+            get(move || async move {
+                handler_started.notify_one();
                 sleep(SHORT).await;
                 "hello"
             }),
@@ -532,7 +558,7 @@ mod tests {
         let (mut client, shutdown) = start(app, None, ConnectionTimeouts::new(LONG)).await;
 
         client.write_all(REQUEST).await.unwrap();
-        sleep(SHORT / 4).await;
+        timeout(SOON, started.notified()).await.unwrap();
         shutdown.send(()).await.unwrap();
 
         assert!(
