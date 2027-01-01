@@ -496,12 +496,11 @@ pub async fn start(
         warn!("Failed to load certificates from database: {e}");
     }
 
-    let tls_acceptor = match cert_store.build_tls_config().await {
-        Ok(config) => Some(TlsAcceptor::from(Arc::new(config))),
-        Err(_) => {
-            warn!("No certificates available, HTTPS server disabled");
-            None
-        }
+    let tls_acceptor = if let Ok(config) = cert_store.build_tls_config().await {
+        Some(TlsAcceptor::from(Arc::new(config)))
+    } else {
+        warn!("No certificates available, HTTPS server disabled");
+        None
     };
 
     let http_app = if tls_acceptor.is_some() {
