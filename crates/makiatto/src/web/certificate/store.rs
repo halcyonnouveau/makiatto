@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use base64::prelude::*;
 use miette::Result;
-use rustls::crypto::aws_lc_rs::sign::any_supported_type;
+use rustls::crypto::aws_lc_rs::{default_provider, sign::any_supported_type};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::{ServerConfig, sign::CertifiedKey};
@@ -205,7 +205,9 @@ impl CertificateStore {
             default_cert,
         };
 
-        let mut config = ServerConfig::builder()
+        let mut config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| miette::miette!("Failed to configure TLS versions: {e}"))?
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(cert_resolver));
 
