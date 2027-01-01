@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.4](https://github.com/halcyonnouveau/makiatto/compare/v0.6.3...v0.6.4) - 2027-01-02
+
+### Fixed
+
+- *(wireguard)* remove the interface without touching DNS ([#249](https://github.com/halcyonnouveau/makiatto/pull/249))
+
 ## [0.6.3](https://github.com/halcyonnouveau/makiatto/compare/v0.6.2...v0.6.3) - 2027-01-02
 
 ### Fixed
