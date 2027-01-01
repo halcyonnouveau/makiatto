@@ -1,0 +1,6 @@
+# Holding one of these across an await corrupts the span stack of the thread the
+# task started on, which later panics. Use `.instrument(span)` instead.
+await-holding-invalid-types = [
+    "tracing::span::Entered",
+    "tracing::span::EnteredSpan",
+]

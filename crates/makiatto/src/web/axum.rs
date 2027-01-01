@@ -31,7 +31,7 @@ use tower_http::{
     services::ServeDir,
     timeout::TimeoutLayer,
 };
-use tracing::{debug, error, info, instrument, warn};
+use tracing::{Instrument, debug, error, info, instrument, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::web::extract::Host;
@@ -149,12 +149,12 @@ async fn handle_request(
         file.path = %domain_path.display(),
         cdn.cache.hit = false
     );
-    let _enter = file_span.enter();
 
     let serve_dir = ServeDir::new(&domain_path);
     // `ServeDir`'s error type is `Infallible`, so this cannot fail.
     let mut response = serve_dir
         .oneshot(final_request)
+        .instrument(file_span)
         .await
         .unwrap_or_else(|never| match never {});
 
