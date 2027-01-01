@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.3](https://github.com/halcyonnouveau/makiatto/compare/v0.6.2...v0.6.3) - 2027-01-02
+
+### Fixed
+
+- *(corrosion)* replace subscriptions that no longer exist ([#246](https://github.com/halcyonnouveau/makiatto/pull/246))
+- *(web)* don't hold a span guard across an await ([#247](https://github.com/halcyonnouveau/makiatto/pull/247))
+
 ## [0.6.2](https://github.com/halcyonnouveau/makiatto/compare/v0.6.1...v0.6.2) - 2027-01-01
 
 ### Fixed
