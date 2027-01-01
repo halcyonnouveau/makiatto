@@ -5,26 +5,26 @@
 //! those exhaust the process limit and stop the node from accepting anyone.
 
 use std::{
-    error::Error,
     io,
     net::SocketAddr,
     pin::Pin,
-    task::{Context, Poll, ready},
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
     time::Duration,
 };
 
 use axum::Router;
 use futures::pin_mut;
-use hyper::body::Incoming;
+use hyper::body::{Body, Buf, Bytes, Frame, Incoming, SizeHint};
 use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
     server::conn::auto,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
     sync::mpsc,
-    time::{Instant, Sleep, sleep, timeout},
+    time::{Instant, sleep, timeout},
 };
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
@@ -45,7 +45,7 @@ pub(crate) struct ConnectionTimeouts {
     /// limits how long a keep-alive connection can wait between requests
     header_read: Duration,
 
-    /// Time allowed without a single byte being read or written
+    /// Time allowed without a new request, response or download progress
     idle: Duration,
 }
 
@@ -56,7 +56,7 @@ impl ConnectionTimeouts {
             header_read: Duration::from_secs(30),
             // a connection is silent while its request is being handled, so this
             // has to outlast the slowest request we allow
-            idle: request_timeout + Duration::from_secs(15),
+            idle: request_timeout.saturating_add(Duration::from_secs(15)),
         }
     }
 }
@@ -86,8 +86,6 @@ pub(crate) async fn serve(
         let shutdown = shutdown.clone();
 
         tokio::spawn(async move {
-            let stream = IdleTimeout::new(stream, timeouts.idle);
-
             let Some(tls_acceptor) = tls_acceptor else {
                 serve_connection(stream, addr, app, timeouts, shutdown).await;
                 return;
@@ -135,8 +133,19 @@ async fn serve_connection<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    // Neither protocol detection nor HTTP/2 is covered by Hyper's HTTP/1
+    // header timer. Start the first deadline before polling the connection.
+    let progress = Progress(Arc::new(Mutex::new(None)));
+    let watchdog = progress.clone();
     let service = hyper::service::service_fn(move |request: hyper::Request<Incoming>| {
-        app.clone().oneshot(request)
+        let progress = progress.clone();
+        progress.record();
+        let response = app.clone().oneshot(request);
+        async move {
+            let response = response.await?;
+            progress.record();
+            Ok::<_, std::convert::Infallible>(response.map(|body| TrackedBody { body, progress }))
+        }
     });
 
     let mut builder = auto::Builder::new(TokioExecutor::new());
@@ -148,122 +157,110 @@ async fn serve_connection<S>(
     let connection = builder.serve_connection_with_upgrades(TokioIo::new(stream), service);
     pin_mut!(connection);
 
-    let result = tokio::select! {
-        result = connection.as_mut() => result,
-        () = shutdown.cancelled() => {
-            connection.as_mut().graceful_shutdown();
-            connection.await
+    let serve = async {
+        tokio::select! {
+            result = connection.as_mut() => result,
+            () = shutdown.cancelled() => {
+                connection.as_mut().graceful_shutdown();
+                connection.await
+            }
         }
     };
-
-    match result {
-        Ok(()) => {}
-        Err(e) if is_timeout(e.as_ref()) => debug!("Connection from {addr} timed out"),
-        Err(e) => warn!("Error serving connection from {addr}: {e}"),
-    }
-}
-
-fn is_timeout(error: &(dyn Error + 'static)) -> bool {
-    let mut source = Some(error);
-
-    while let Some(error) = source {
-        let timed_out = error
-            .downcast_ref::<hyper::Error>()
-            .is_some_and(hyper::Error::is_timeout)
-            || error
-                .downcast_ref::<io::Error>()
-                .is_some_and(|e| e.kind() == io::ErrorKind::TimedOut);
-
-        if timed_out {
-            return true;
-        }
-        source = error.source();
-    }
-
-    false
-}
-
-/// Fails reads and writes once the stream has gone too long without progress.
-///
-/// Hyper's header timeout only starts after it has read enough to tell HTTP/1
-/// and HTTP/2 apart, so on its own it never catches a client that sends nothing.
-struct IdleTimeout<S> {
-    stream: S,
-    timeout: Duration,
-    deadline: Pin<Box<Sleep>>,
-}
-
-impl<S> IdleTimeout<S> {
-    fn new(stream: S, timeout: Duration) -> Self {
-        Self {
-            stream,
-            timeout,
-            deadline: Box::pin(sleep(timeout)),
+    tokio::select! {
+        () = watchdog.expired(timeouts) => debug!("Connection from {addr} timed out"),
+        result = serve => match result {
+            Ok(()) => {}
+            Err(e) if e.downcast_ref::<hyper::Error>().is_some_and(hyper::Error::is_timeout) =>
+                debug!("Connection from {addr} timed out"),
+            Err(e) => warn!("Error serving connection from {addr}: {e}"),
         }
     }
+}
 
-    /// Push the deadline back if the operation finished, or fail it if the
-    /// deadline has passed.
-    fn check<T>(&mut self, cx: &mut Context<'_>, poll: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
-        if poll.is_ready() {
-            self.deadline.as_mut().reset(Instant::now() + self.timeout);
-            return poll;
+/// HTTP/2 control frames and incomplete requests must not extend the deadline.
+/// Check independently of socket polls, even whilst draining after shutdown.
+#[derive(Clone)]
+struct Progress(Arc<Mutex<Option<Instant>>>);
+
+impl Progress {
+    fn record(&self) {
+        *self.0.lock().unwrap() = Some(Instant::now());
+    }
+
+    async fn expired(&self, timeouts: ConnectionTimeouts) {
+        sleep(timeouts.header_read.min(timeouts.idle)).await;
+        loop {
+            let Some(last) = *self.0.lock().unwrap() else {
+                return;
+            };
+            let remaining = timeouts.idle.saturating_sub(last.elapsed());
+            if remaining.is_zero() {
+                return;
+            }
+            sleep(remaining).await;
         }
-
-        ready!(self.deadline.as_mut().poll(cx));
-        Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
     }
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for IdleTimeout<S> {
-    fn poll_read(
+struct TrackedBody {
+    body: axum::body::Body,
+    progress: Progress,
+}
+
+impl Body for TrackedBody {
+    type Data = TrackedData;
+    type Error = axum::Error;
+
+    fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let poll = Pin::new(&mut self.stream).poll_read(cx, buf);
-        self.check(cx, poll)
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let Some(frame) = std::task::ready!(Pin::new(&mut self.body).poll_frame(cx)) else {
+            return Poll::Ready(None);
+        };
+        Poll::Ready(Some(frame.map(|frame| {
+            frame.map_data(|data| TrackedData {
+                data,
+                progress: self.progress.clone(),
+            })
+        })))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for IdleTimeout<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let poll = Pin::new(&mut self.stream).poll_write(cx, buf);
-        self.check(cx, poll)
+// Hyper may take many writes (or HTTP/2 window updates) to send a single
+// frame. Count bytes as it consumes them, not just when it polls the body.
+struct TrackedData {
+    data: Bytes,
+    progress: Progress,
+}
+
+impl Buf for TrackedData {
+    fn remaining(&self) -> usize {
+        self.data.remaining()
     }
 
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        let poll = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
-        self.check(cx, poll)
+    fn chunk(&self) -> &[u8] {
+        self.data.chunk()
     }
 
-    fn is_write_vectored(&self) -> bool {
-        self.stream.is_write_vectored()
-    }
-
-    // flushing a socket is a no-op that always succeeds, so it must not count as
-    // progress
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
+    fn advance(&mut self, count: usize) {
+        self.data.advance(count);
+        if count > 0 {
+            self.progress.record();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use axum::routing::get;
     use rustls::{
         ServerConfig,
@@ -281,6 +278,93 @@ mod tests {
     const SOON: Duration = Duration::from_secs(5);
 
     const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    const SETTINGS: &[u8] = &[0, 0, 0, 4, 0, 0, 0, 0, 0];
+
+    #[tokio::test]
+    async fn bounds_protocol_detection() {
+        let timeouts = ConnectionTimeouts {
+            header_read: SHORT,
+            ..ConnectionTimeouts::new(LONG)
+        };
+        let (mut client, _shutdown) = start(hello(), None, timeouts).await;
+        client.write_all(&PREFACE[..3]).await.unwrap();
+        assert_closed(&mut client).await;
+    }
+
+    #[tokio::test]
+    async fn http2_control_frames_do_not_keep_a_connection_alive() {
+        let timeouts = ConnectionTimeouts {
+            idle: SHORT,
+            ..ConnectionTimeouts::new(LONG)
+        };
+        let (mut client, _shutdown) = start(hello(), None, timeouts).await;
+        client.write_all(PREFACE).await.unwrap();
+        client.write_all(SETTINGS).await.unwrap();
+        let (mut reader, mut writer) = client.into_split();
+        let ping = tokio::spawn(async move {
+            let frame = [0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+            while writer.write_all(&frame).await.is_ok() {
+                sleep(SHORT / 4).await;
+            }
+        });
+        let mut frames = Vec::new();
+        let _ = timeout(SOON, reader.read_to_end(&mut frames))
+            .await
+            .unwrap();
+        ping.abort();
+        assert!(frames.windows(8).any(|w| w == [1, 2, 3, 4, 5, 6, 7, 8]));
+    }
+
+    #[tokio::test]
+    async fn closes_stalled_response_without_socket_polls() {
+        let app = Router::new().route(
+            "/",
+            get(|| async {
+                axum::body::Body::from_stream(futures::stream::pending::<io::Result<String>>())
+            }),
+        );
+        let timeouts = ConnectionTimeouts {
+            idle: SHORT,
+            ..ConnectionTimeouts::new(LONG)
+        };
+        let (mut client, _shutdown) = start(app, None, timeouts).await;
+        client.write_all(REQUEST).await.unwrap();
+        client.write_all(b"G").await.unwrap();
+        assert_closed(&mut client).await;
+    }
+
+    #[tokio::test]
+    async fn allows_slow_http2_download_of_a_single_frame() {
+        use futures::StreamExt;
+
+        const SIZE: usize = 512 * 1024;
+        let app = Router::new().route("/", get(|| async { vec![1u8; SIZE] }));
+        let timeouts = ConnectionTimeouts {
+            idle: SHORT,
+            ..ConnectionTimeouts::new(LONG)
+        };
+        let (client, _shutdown) = start(app, None, timeouts).await;
+        let uri = format!("http://{}/", client.peer_addr().unwrap());
+        let (mut sender, connection) =
+            hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                .initial_stream_window_size(32768)
+                .handshake(TokioIo::new(client))
+                .await
+                .unwrap();
+        tokio::spawn(connection);
+        let request = hyper::Request::get(uri)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = sender.send_request(request).await.unwrap();
+        let mut body = axum::body::Body::new(response.into_body()).into_data_stream();
+        let mut received = 0;
+        while let Some(chunk) = body.next().await {
+            received += chunk.unwrap().len();
+            sleep(SHORT / 8).await;
+        }
+        assert_eq!(received, SIZE);
+    }
 
     #[derive(Debug)]
     struct NoCertificate;
@@ -355,12 +439,15 @@ mod tests {
             header_read: SHORT,
             idle: LONG,
         };
-        let (client, _shutdown) = start(hello(), None, timeouts).await;
+        let (mut client, _shutdown) = start(hello(), None, timeouts).await;
+        // Exercise Hyper's keep-alive header timer independently of the first request.
+        client.write_all(REQUEST).await.unwrap();
+        read_response(&mut client).await;
         let (mut reader, mut writer) = client.into_split();
 
         let trickle = tokio::spawn(async move {
-            let _ = writer.write_all(b"GET / HTTP/1.1\r\n").await;
-            while writer.write_all(b"X-A: b\r\n").await.is_ok() {
+            let _ = writer.write_all(b"GET / HTTP/1.1\r\nX-A: ").await;
+            while writer.write_all(b"b").await.is_ok() {
                 sleep(SHORT / 10).await;
             }
         });
