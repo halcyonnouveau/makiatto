@@ -152,8 +152,7 @@ where
             .map_err(|e| miette!("Failed to create WireGuard API: {e}"))?;
 
         if Self::check_interface_exists(&wgapi) {
-            wgapi
-                .remove_interface()
+            Self::remove_interface(&wgapi, &config.interface)
                 .map_err(|e| miette!("Failed to remove existing interface: {e}"))?;
         }
 
@@ -336,9 +335,8 @@ where
         info!("Cleaning up WireGuard interface");
 
         if Self::check_interface_exists(&self.api) {
-            self.api
-                .remove_interface()
-                .map_err(|e| miette!("Failed to remove WireGuard interface: {}", e))?;
+            Self::remove_interface(&self.api, &self.config.interface)
+                .map_err(|e| miette!("Failed to remove WireGuard interface: {e}"))?;
             info!("Removed WireGuard interface");
         } else {
             info!("WireGuard interface already removed");
@@ -373,6 +371,56 @@ where
         WGApi<T>: WireguardInterfaceApi,
     {
         wgapi.read_interface_data().is_ok()
+    }
+
+    /// The library's own removal first asks systemd-resolved to clear the
+    /// interface's DNS settings, which needs more privileges than the daemon
+    /// has. We never set any, so only delete the interface.
+    #[cfg(target_os = "linux")]
+    fn remove_interface(_wgapi: &WGApi<T>, name: &str) -> Result<()> {
+        delete_link(name).map_err(|e| miette!("{e}"))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn remove_interface(wgapi: &WGApi<T>, _name: &str) -> Result<()> {
+        wgapi.remove_interface().map_err(|e| miette!("{e}"))
+    }
+}
+
+/// Delete a network interface. Needs `cap_net_admin`, which the daemon has.
+#[cfg(target_os = "linux")]
+fn delete_link(name: &str) -> std::io::Result<()> {
+    use netlink_packet_core::{NLM_F_ACK, NLM_F_REQUEST, NetlinkMessage, NetlinkPayload};
+    use netlink_packet_route::{
+        RouteNetlinkMessage,
+        link::{LinkAttribute, LinkMessage},
+    };
+    use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_ROUTE};
+
+    let mut link = LinkMessage::default();
+    link.attributes
+        .push(LinkAttribute::IfName(name.to_string()));
+
+    let mut request = NetlinkMessage::from(RouteNetlinkMessage::DelLink(link));
+    request.header.flags = NLM_F_REQUEST | NLM_F_ACK;
+    request.finalize();
+    let mut buffer = vec![0; request.buffer_len()];
+    request.serialize(&mut buffer);
+
+    let socket = Socket::new(NETLINK_ROUTE)?;
+    socket.connect(&SocketAddr::new(0, 0))?;
+    socket.send(&buffer, 0)?;
+
+    let (reply, _) = socket.recv_from_full()?;
+    let reply = NetlinkMessage::<RouteNetlinkMessage>::deserialize(&reply)
+        .map_err(std::io::Error::other)?;
+    match reply.payload {
+        // an error without a code is the acknowledgement
+        NetlinkPayload::Error(e) if e.code.is_none() => Ok(()),
+        NetlinkPayload::Error(e) => Err(e.to_io()),
+        other => Err(std::io::Error::other(format!(
+            "unexpected netlink reply: {other:?}"
+        ))),
     }
 }
 
@@ -465,4 +513,22 @@ pub async fn cleanup_wireguard(handle: tokio::task::JoinHandle<Result<()>>) -> R
     handle
         .await
         .map_err(|e| miette!("WireGuard task panicked: {e}"))?
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deleting_a_missing_interface_is_an_error() {
+        const EPERM: i32 = 1;
+        const ENODEV: i32 = 19;
+
+        // without cap_net_admin the kernel may refuse before looking it up
+        let error = delete_link("makiatto-none").unwrap_err();
+        assert!(
+            matches!(error.raw_os_error(), Some(ENODEV | EPERM)),
+            "unexpected error: {error}"
+        );
+    }
 }
