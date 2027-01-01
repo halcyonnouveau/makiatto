@@ -335,50 +335,17 @@ impl SubscriptionWatcher {
             });
 
         loop {
-            let (url, is_new) = if let Some(query_id) = &state.query_id {
-                let from = if state.last_change_id > 0 {
-                    format!("?from={}", state.last_change_id)
-                } else {
-                    String::new()
-                };
-                (format!("{api_base}/{query_id}{from}"), false)
-            } else {
-                (api_base.clone(), true)
-            };
-
             debug!(
-                "Subscribing to query: {state_key} (new: {is_new}, from: {})",
+                "Subscribing to query: {state_key} (new: {}, from: {})",
+                state.query_id.is_none(),
                 state.last_change_id
             );
 
-            let response = if is_new {
-                client
-                    .post(&url)
-                    .header("content-type", "application/json")
-                    .body(format!("\"{query}\""))
-                    .send()
-                    .await
-                    .map_err(|e| miette::miette!("Failed to create subscription: {e}"))?
-            } else {
-                client
-                    .get(&url)
-                    .send()
-                    .await
-                    .map_err(|e| miette::miette!("Failed to reconnect to subscription: {e}"))?
-            };
-
-            // handle new subscription ID
-            if is_new
-                && let Some(query_id_str) = response.headers().get("corro-query-id")
-                && let Ok(query_id_str) = query_id_str.to_str()
-            {
-                state.query_id = Some(query_id_str.to_string());
-                info!("New subscription created with ID: {query_id_str}");
-
-                self.cache_store
-                    .set_subscription(state_key, state.clone())
-                    .await;
-            }
+            let response =
+                open_subscription(&client, &api_base, query, state_key, &mut state).await?;
+            self.cache_store
+                .set_subscription(state_key, state.clone())
+                .await;
 
             let reader = StreamReader::new(
                 response
@@ -439,6 +406,9 @@ impl SubscriptionWatcher {
                                 } else {
                                     debug!("Skipping initial query result - waiting for EOQ");
                                 }
+                            }
+                            QueryEvent::Error(e) => {
+                                warn!("Corrosion reported an error for {state_key}: {e}");
                             }
                             _ => {
                                 // Handle other event types (if any)
@@ -644,6 +614,60 @@ impl SubscriptionWatcher {
     }
 }
 
+/// Open the subscription saved in `state`. Creates a new one if there isn't one
+/// saved, or if Corrosion no longer has it.
+async fn open_subscription(
+    client: &reqwest::Client,
+    api_base: &str,
+    query: &str,
+    state_key: &str,
+    state: &mut SubscriptionState,
+) -> Result<reqwest::Response> {
+    if let Some(query_id) = &state.query_id {
+        let from = if state.last_change_id > 0 {
+            format!("?from={}", state.last_change_id)
+        } else {
+            String::new()
+        };
+
+        let response = client
+            .get(format!("{api_base}/{query_id}{from}"))
+            .send()
+            .await
+            .map_err(|e| miette::miette!("Failed to reconnect to subscription: {e}"))?;
+
+        if response.status() != reqwest::StatusCode::NOT_FOUND {
+            return response
+                .error_for_status()
+                .map_err(|e| miette::miette!("Failed to reconnect to subscription: {e}"));
+        }
+
+        // Corrosion deletes subscriptions it can't restore when it starts, so
+        // asking for this ID again would never work
+        warn!("Subscription {query_id} for {state_key} no longer exists, creating a new one");
+        state.query_id = None;
+        state.last_change_id = 0;
+    }
+
+    let response = client
+        .post(api_base)
+        .header("content-type", "application/json")
+        .body(format!("\"{query}\""))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| miette::miette!("Failed to create subscription: {e}"))?;
+
+    if let Some(query_id) = response.headers().get("corro-query-id")
+        && let Ok(query_id) = query_id.to_str()
+    {
+        info!("New subscription created with ID: {query_id}");
+        state.query_id = Some(query_id.to_string());
+    }
+
+    Ok(response)
+}
+
 impl Clone for SubscriptionWatcher {
     fn clone(&self) -> Self {
         Self {
@@ -654,5 +678,101 @@ impl Clone for SubscriptionWatcher {
             dns_restart_tx: self.dns_restart_tx.clone(),
             axum_restart_tx: self.axum_restart_tx.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::{Router, extract::Path, http::StatusCode, routing};
+
+    use super::*;
+
+    /// A stand-in for Corrosion's API that only knows the subscription "live".
+    /// Returns its base URL and the number of subscriptions created so far.
+    async fn corrosion(create_status: StatusCode) -> (String, Arc<AtomicUsize>) {
+        let created = Arc::new(AtomicUsize::new(0));
+        let counter = created.clone();
+        let app = Router::new()
+            .route(
+                "/subs",
+                routing::post(move || async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    (create_status, [("corro-query-id", "live")], "")
+                }),
+            )
+            .route(
+                "/subs/{id}",
+                routing::get(|Path(id): Path<String>| async move {
+                    match id.as_str() {
+                        "live" => (StatusCode::OK, ""),
+                        "broken" => (StatusCode::INTERNAL_SERVER_ERROR, ""),
+                        _ => (StatusCode::NOT_FOUND, r#"{"error":"could not find it"}"#),
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/subs", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, created)
+    }
+
+    fn saved(query_id: Option<&str>, last_change_id: u64) -> SubscriptionState {
+        SubscriptionState {
+            query_id: query_id.map(String::from),
+            last_change_id,
+        }
+    }
+
+    async fn open(base: &str, state: &mut SubscriptionState) -> Result<reqwest::Response> {
+        open_subscription(&reqwest::Client::new(), base, "SELECT 1", "test", state).await
+    }
+
+    #[tokio::test]
+    async fn replaces_a_subscription_corrosion_no_longer_has() {
+        let (base, created) = corrosion(StatusCode::OK).await;
+        let mut state = saved(Some("gone"), 42);
+
+        let response = open(&base, &mut state).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(state.query_id.as_deref(), Some("live"));
+        assert_eq!(state.last_change_id, 0);
+        assert_eq!(created.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn resumes_a_subscription_that_still_exists() {
+        let (base, created) = corrosion(StatusCode::OK).await;
+        let mut state = saved(Some("live"), 42);
+
+        open(&base, &mut state).await.unwrap();
+
+        assert_eq!(state.query_id.as_deref(), Some("live"));
+        assert_eq!(state.last_change_id, 42);
+        assert_eq!(created.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn keeps_the_saved_subscription_on_other_errors() {
+        let (base, created) = corrosion(StatusCode::OK).await;
+        let mut state = saved(Some("broken"), 42);
+
+        assert!(open(&base, &mut state).await.is_err());
+
+        assert_eq!(state.query_id.as_deref(), Some("broken"));
+        assert_eq!(state.last_change_id, 42);
+        assert_eq!(created.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn fails_when_a_subscription_cannot_be_created() {
+        let (base, _) = corrosion(StatusCode::INTERNAL_SERVER_ERROR).await;
+        let mut state = saved(None, 0);
+
+        assert!(open(&base, &mut state).await.is_err());
+        assert_eq!(state.query_id, None);
     }
 }
