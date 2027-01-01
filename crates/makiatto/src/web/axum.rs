@@ -21,7 +21,6 @@ use axum::{
 use miette::Result;
 use opentelemetry::trace::TraceContextExt;
 use opentelemetry::{KeyValue, global};
-use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tower::{ServiceExt, limit::ConcurrencyLimitLayer};
 use tower_http::{
@@ -520,7 +519,7 @@ pub async fn start(
     // Own both listeners here so a certificate restart releases the ports
     // before returning, whilst established connections drain independently.
     let http_server = async {
-        let listener = TcpListener::bind(http_addr)
+        let listener = server::bind(http_addr)
             .await
             .map_err(|e| miette::miette!("Failed to bind HTTP socket on {http_addr}: {e}"))?;
         info!("HTTP server listening on {http_addr}");
@@ -529,7 +528,7 @@ pub async fn start(
     };
     let https_server = async {
         if let Some(acceptor) = tls_acceptor {
-            let listener = TcpListener::bind(https_addr)
+            let listener = server::bind(https_addr)
                 .await
                 .map_err(|e| miette::miette!("Failed to bind HTTPS socket on {https_addr}: {e}"))?;
             info!("HTTPS server listening on {https_addr}");

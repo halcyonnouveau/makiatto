@@ -33,7 +33,7 @@ use tracing::{debug, error, warn};
 /// How long to wait before accepting again after an error such as running out of
 /// file descriptors. These don't clear instantly, and retrying in a tight loop
 /// logs fast enough to fill the disk.
-const ACCEPT_RETRY_DELAY: Duration = Duration::from_secs(1);
+const RETRY_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ConnectionTimeouts {
@@ -56,6 +56,21 @@ impl ConnectionTimeouts {
             // a connection is silent while its request is being handled, so this
             // has to outlast the slowest request we allow
             idle: request_timeout.saturating_add(Duration::from_secs(15)),
+        }
+    }
+}
+
+/// A certificate change can restart the listeners whilst the process is still
+/// out of descriptors. Retry just those failures, as we do for accept.
+pub(crate) async fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
+    loop {
+        match TcpListener::bind(addr).await {
+            // ENFILE and EMFILE on Linux
+            Err(e) if matches!(e.raw_os_error(), Some(23 | 24)) => {
+                error!("Failed to bind listener on {addr}: {e}");
+                sleep(RETRY_DELAY).await;
+            }
+            result => return result,
         }
     }
 }
@@ -105,7 +120,7 @@ async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
             Err(e) if is_connection_error(&e) => {}
             Err(e) => {
                 error!("Failed to accept connection: {e}");
-                sleep(ACCEPT_RETRY_DELAY).await;
+                sleep(RETRY_DELAY).await;
             }
         }
     }
@@ -281,6 +296,17 @@ mod tests {
     const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
     const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
     const SETTINGS: &[u8] = &[0, 0, 0, 4, 0, 0, 0, 0, 0];
+
+    #[tokio::test]
+    async fn bind_reports_address_conflicts_without_retrying() {
+        let listener = bind(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let error = timeout(SOON, bind(addr)).await.unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+    }
+
     #[tokio::test]
     async fn shutdown_cancels_pending_handshakes() {
         let acceptor = tls_acceptor();
