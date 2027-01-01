@@ -4311,7 +4311,7 @@ dependencies = [
 
 [[package]]
 name = "makiatto"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "argh",
  "async-trait",
@@ -4374,7 +4374,7 @@ dependencies = [
 
 [[package]]
 name = "makiatto-cli"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "argh",
  "base64 0.23.1",
