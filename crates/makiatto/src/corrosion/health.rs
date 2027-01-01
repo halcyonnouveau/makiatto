@@ -237,8 +237,7 @@ impl HealthMonitor {
         match timeout(http_timeout, async {
             let client = reqwest::Client::builder()
                 .danger_accept_invalid_certs(true)
-                .build()
-                .unwrap();
+                .build()?;
             let mut headers = reqwest::header::HeaderMap::new();
             headers.insert(
                 reqwest::header::HOST,

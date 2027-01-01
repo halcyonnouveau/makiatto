@@ -223,7 +223,9 @@ pub async fn execute_transactions(statements: &[Statement]) -> Result<()> {
     let json_payload = serde_json::to_string(statements)
         .map_err(|e| miette::miette!("Failed to serialise SQL statements: {e}"))?;
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .build()
+        .map_err(|e| miette::miette!("Failed to create HTTP client: {e}"))?;
     let response = client
         .post(format!(
             "http://127.0.0.1:{CORROSION_API_PORT}/v1/transactions"
