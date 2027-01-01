@@ -470,7 +470,9 @@ pub(crate) async fn download_geolite(path: &Utf8PathBuf) -> Result<()> {
         .await
         .map_err(|e| miette::miette!("Couldn't create GeoLite dir: {e}"))?;
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .build()
+        .map_err(|e| miette::miette!("Failed to create HTTP client: {e}"))?;
 
     let response = client
         .get("https://github.com/P3TERX/GeoLite.mmdb/raw/download/GeoLite2-City.mmdb")
