@@ -541,6 +541,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn allows_uploads_beyond_the_header_deadline() {
+        let app = Router::new().route("/", axum::routing::post(|body: String| async move { body }));
+        let timeouts = ConnectionTimeouts {
+            header_read: SHORT,
+            ..ConnectionTimeouts::new(LONG)
+        };
+        let (mut client, _shutdown) = start(app, None, timeouts).await;
+        client
+            .write_all(b"POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhe")
+            .await
+            .unwrap();
+        sleep(SHORT * 2).await;
+        client.write_all(b"llo").await.unwrap();
+        assert!(
+            read_response(&mut client)
+                .await
+                .starts_with("HTTP/1.1 200 OK")
+        );
+    }
+
+    #[tokio::test]
     async fn allows_requests_up_to_the_request_timeout() {
         let request_timeout = Duration::from_secs(60);
         let timeouts = ConnectionTimeouts::new(request_timeout);
