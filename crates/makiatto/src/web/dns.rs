@@ -162,7 +162,7 @@ impl Handler {
             "NS" => RData::NS(rdata::NS(Name::from_str_relaxed(value).ok()?)),
             "SOA" => RData::SOA(Self::soa_from_string(value)?),
             "SRV" => RData::SRV(Self::srv_from_string(value)?),
-            "TXT" => RData::TXT(TXT::new(vec![value.to_string()])),
+            "TXT" => RData::TXT(TXT::try_from(value.to_string()).ok()?),
             _ => return None,
         };
 

@@ -48,8 +48,8 @@ sqlx = { version = "0.9", features = [
 ] }
 
 # WASM Runtime
-wasmtime = "50"
-wasmtime-wasi = "50"
+wasmtime = "52"
+wasmtime-wasi = "52"
 
 # DNS
 hickory-proto = "0.26"
@@ -58,7 +58,7 @@ hickory-server = { version = "0.26", features = [
     "tls-aws-lc-rs",
     "quic-aws-lc-rs",
 ] }
-maxminddb = "0.32"
+maxminddb = "0.34"
 
 # Web
 axum = "0.8"
@@ -95,11 +95,11 @@ camino = "1.2"
 dashmap = "6.1"
 defguard_wireguard_rs = "0.12"
 flate2 = "1.0"
-geo = "0.33"
+geo = "0.34"
 globset = "0.4"
 indoc = "2.0"
-jiff = "0.2"
-notify-debouncer-full = "0.7"
+jiff = "1"
+notify-debouncer-full = "0.8"
 rand = "0.10"
 reqwest = { version = "0.13", features = [
     "json",
@@ -125,7 +125,7 @@ moka = { version = "0.12", features = ["future"] }
 
 # Testing
 ctor = "1"
-testcontainers = "0.28"
+testcontainers = "0.29"
 
 [patch.crates-io]
 # Patch dependencies for imageflow
