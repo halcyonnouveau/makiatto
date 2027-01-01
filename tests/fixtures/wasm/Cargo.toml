@@ -6,7 +6,7 @@ members = [
 resolver = "2"
 
 [workspace.dependencies]
-wit-bindgen = "0.63"
+wit-bindgen = "0.64"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "allow"

@@ -162,7 +162,7 @@ impl Handler {
             "NS" => RData::NS(rdata::NS(Name::from_str_relaxed(value).ok()?)),
             "SOA" => RData::SOA(Self::soa_from_string(value)?),
             "SRV" => RData::SRV(Self::srv_from_string(value)?),
-            "TXT" => RData::TXT(TXT::new(vec![value.to_string()])),
+            "TXT" => RData::TXT(TXT::try_from(value.to_string()).ok()?),
             _ => return None,
         };
 
@@ -470,7 +470,9 @@ pub(crate) async fn download_geolite(path: &Utf8PathBuf) -> Result<()> {
         .await
         .map_err(|e| miette::miette!("Couldn't create GeoLite dir: {e}"))?;
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .build()
+        .map_err(|e| miette::miette!("Failed to create HTTP client: {e}"))?;
 
     let response = client
         .get("https://github.com/P3TERX/GeoLite.mmdb/raw/download/GeoLite2-City.mmdb")

@@ -18,15 +18,11 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
-use futures::pin_mut;
-use hyper::body::Incoming;
-use hyper_util::rt::{TokioExecutor, TokioIo};
 use miette::Result;
 use opentelemetry::trace::TraceContextExt;
 use opentelemetry::{KeyValue, global};
-use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
-use tower::{Service, ServiceExt, limit::ConcurrencyLimitLayer};
+use tower::{ServiceExt, limit::ConcurrencyLimitLayer};
 use tower_http::{
     compression::{
         CompressionLayer, Predicate,
@@ -45,6 +41,7 @@ use crate::{
     web::{
         certificate::CertificateStore,
         image::ImageProcessor,
+        server::{self, ConnectionTimeouts},
         wasm::{WasmRuntime, wasm_function_middleware, wasm_transform_middleware},
     },
 };
@@ -491,33 +488,22 @@ pub async fn start(
         .parse()
         .map_err(|e| miette::miette!("Invalid HTTPS address: {e}"))?;
 
+    let timeouts = ConnectionTimeouts::new(Duration::from_secs(config.web.request_timeout_secs));
+
     let cert_store = CertificateStore::new();
 
     if let Err(e) = cert_store.load_certificates().await {
         warn!("Failed to load certificates from database: {e}");
     }
 
-    let (https_server, https_active) = if let Ok(tls_config) = cert_store.build_tls_config().await {
-        let tls_acceptor = TlsAcceptor::from(Arc::new(tls_config));
-        let (https_shutdown_tx, https_shutdown_rx) = tokio::sync::mpsc::channel(1);
-        (
-            Some((
-                tokio::spawn(https_server(
-                    app.clone(),
-                    https_addr,
-                    tls_acceptor,
-                    https_shutdown_rx,
-                )),
-                https_shutdown_tx,
-            )),
-            true,
-        )
+    let tls_acceptor = if let Ok(config) = cert_store.build_tls_config().await {
+        Some(TlsAcceptor::from(Arc::new(config)))
     } else {
         warn!("No certificates available, HTTPS server disabled");
-        (None, false)
+        None
     };
 
-    let http_app = if https_active {
+    let http_app = if tls_acceptor.is_some() {
         Router::new()
             .route(
                 "/.well-known/acme-challenge/{token}",
@@ -529,63 +515,35 @@ pub async fn start(
         app.clone()
     };
 
-    let (http_shutdown_tx, mut http_shutdown_rx) = tokio::sync::mpsc::channel(1);
-    let http_server = tokio::spawn(async move {
-        let listener = TcpListener::bind(http_addr)
+    // Own both listeners here so a certificate restart releases the ports
+    // before returning, whilst established connections drain independently.
+    let http_server = async {
+        let listener = server::bind(http_addr)
             .await
             .map_err(|e| miette::miette!("Failed to bind HTTP socket on {http_addr}: {e}"))?;
-
         info!("HTTP server listening on {http_addr}");
-
-        axum::serve(listener, http_app)
-            .with_graceful_shutdown(async move {
-                let _ = http_shutdown_rx.recv().await;
-            })
-            .await
-            .map_err(|e| miette::miette!("HTTP server error: {e}"))?;
-
-        Ok::<(), miette::Error>(())
-    });
-
-    if let Some((https_handle, https_shutdown_tx)) = https_server {
-        tokio::select! {
-            result = http_server => {
-                match result {
-                    Ok(Ok(())) => {},
-                    Ok(Err(e)) => error!("HTTP server error: {e}"),
-                    Err(e) => error!("HTTP server task failed: {e}"),
-                }
-            }
-            result = https_handle => {
-                match result {
-                    Ok(Ok(())) => {},
-                    Ok(Err(e)) => error!("HTTPS server error: {e}"),
-                    Err(e) => error!("HTTPS server task failed: {e}"),
-                }
-            }
-            _ = shutdown_rx.recv() => {
-                info!("Web server received shutdown signal");
-                let _ = http_shutdown_tx.send(()).await;
-                let _ = https_shutdown_tx.send(()).await;
-            }
+        server::serve(listener, http_app, None, timeouts).await;
+        Ok(())
+    };
+    let https_server = async {
+        if let Some(acceptor) = tls_acceptor {
+            let listener = server::bind(https_addr)
+                .await
+                .map_err(|e| miette::miette!("Failed to bind HTTPS socket on {https_addr}: {e}"))?;
+            info!("HTTPS server listening on {https_addr}");
+            server::serve(listener, app, Some(acceptor), timeouts).await;
         }
-    } else {
-        tokio::select! {
-            result = http_server => {
-                match result {
-                    Ok(Ok(())) => {},
-                    Ok(Err(e)) => error!("HTTP server error: {e}"),
-                    Err(e) => error!("HTTP server task failed: {e}"),
-                }
-            }
-            _ = shutdown_rx.recv() => {
-                info!("Web server received shutdown signal");
-                let _ = http_shutdown_tx.send(()).await;
-            }
+        std::future::pending().await
+    };
+
+    tokio::select! {
+        result = http_server => result,
+        result = https_server => result,
+        _ = shutdown_rx.recv() => {
+            info!("Web server received shutdown signal");
+            Ok(())
         }
     }
-
-    Ok(())
 }
 
 /// Async existence check (avoids blocking the runtime with `std::fs`).
@@ -815,66 +773,4 @@ pub(crate) fn resolve_cname(cache: &HashMap<String, String>, domain: &str) -> St
     }
 
     current.to_string()
-}
-
-async fn https_server(
-    app: Router,
-    addr: SocketAddr,
-    tls_acceptor: TlsAcceptor,
-    mut shutdown_rx: tokio::sync::mpsc::Receiver<()>,
-) -> Result<()> {
-    let tcp_listener = TcpListener::bind(addr)
-        .await
-        .map_err(|e| miette::miette!("Failed to bind HTTPS socket on {addr}: {e}"))?;
-
-    info!("HTTPS server listening on {addr}");
-
-    let mut make_service = app.into_make_service_with_connect_info::<SocketAddr>();
-
-    pin_mut!(tcp_listener);
-    loop {
-        tokio::select! {
-            result = tcp_listener.accept() => {
-                let (cnx, addr) = match result {
-                    Ok(conn) => conn,
-                    Err(e) => {
-                        error!("Failed to accept connection: {e}");
-                        continue;
-                    }
-                };
-
-                let service = match make_service.call(addr).await {
-                    Ok(service) => service,
-                    Err(e) => {
-                        error!("Failed to create service: {e}");
-                        continue;
-                    }
-                };
-
-                let tls_acceptor = tls_acceptor.clone();
-
-                tokio::spawn(async move {
-                    let Ok(stream) = tls_acceptor.accept(cnx).await else { return; };
-
-                    let hyper_service = hyper::service::service_fn(move |request: hyper::Request<Incoming>| {
-                        service.clone().oneshot(request)
-                    });
-
-                    let ret = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
-                        .serve_connection_with_upgrades(TokioIo::new(stream), hyper_service)
-                        .await;
-
-                    if let Err(err) = ret {
-                        warn!("Error serving connection from {addr}: {err}");
-                    }
-                });
-            }
-            _ = shutdown_rx.recv() => {
-                info!("HTTPS server received shutdown signal");
-                break;
-            }
-        }
-    }
-
-    Ok(())
 }

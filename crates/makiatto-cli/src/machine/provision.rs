@@ -394,6 +394,7 @@ fn setup_systemd_service(ssh: &SshSession) -> Result<()> {
         StartLimitBurst=3
         User=makiatto
         Group=makiatto
+        LimitNOFILE=65536
         Environment=RUST_LOG=makiatto=info
         WorkingDirectory=/var/makiatto
 
